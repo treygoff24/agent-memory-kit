@@ -400,7 +400,7 @@ Validation checks for valid YAML frontmatter, ensures the size delta is within t
 
 The search module provides the scoring and post-processing layer for memory search. Your host framework handles the actual vector and keyword queries; this module combines their results with configurable weights, applies temporal decay to privilege recent memories, and runs MMR diversity re-ranking to prevent near-duplicate results from dominating.
 
-This is the same pipeline running in production since January 2026 with a 60/40 vector/BM25 split, 60-day temporal decay half-life, and MMR lambda of 0.65.
+The algorithms here are extracted from OpenClaw's internal memory search, where they run with a 60/40 vector/BM25 split, 60-day temporal decay half-life, and MMR lambda of 0.65.
 
 ```typescript
 import {
@@ -500,7 +500,7 @@ Similarity is computed using Jaccard on tokenized text, with support for CJK cha
 import { mmrRerank, textSimilarity } from 'agent-memory-kit/search';
 
 // Check text similarity directly
-textSimilarity('the SEZ Act enables zones', 'SEZ Act zone enablement'); // ~0.6
+textSimilarity('the SEZ Act enables zones', 'SEZ Act zone enablement'); // ~0.29
 
 // Re-rank any scored items for diversity
 const diverse = mmrRerank(items, { enabled: true, lambda: 0.65 });
@@ -523,8 +523,8 @@ buildFtsQuery('!!!');                  // null
 
 ```typescript
 interface HybridMergeConfig {
-  vectorWeight: number;                    // Weight for vector scores (default: 0.6)
-  textWeight: number;                      // Weight for BM25 scores (default: 0.4)
+  vectorWeight: number;                    // Weight for vector scores (e.g. 0.6)
+  textWeight: number;                      // Weight for BM25 scores (e.g. 0.4)
   workspaceDir?: string;                   // For temporal decay file-age lookups
   temporalDecay?: Partial<TemporalDecayConfig>;
   mmr?: Partial<MMRConfig>;

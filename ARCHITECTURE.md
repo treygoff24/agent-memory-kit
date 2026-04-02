@@ -380,9 +380,9 @@ The host framework owns the review decision. It calls hasStagedWrite to detect w
 
 ## The search module
 
-The search module provides the hybrid merge pipeline that combines vector similarity scores with BM25 keyword scores, applies temporal decay to privilege recent memories, and runs MMR diversity re-ranking to prevent near-duplicate results from dominating. This is the same pipeline that has been running in production since January 2026.
+The search module provides the hybrid merge pipeline that combines vector similarity scores with BM25 keyword scores, applies temporal decay to privilege recent memories, and runs MMR diversity re-ranking to prevent near-duplicate results from dominating. The algorithms are extracted from OpenClaw's internal memory search.
 
-The module is harness-agnostic. It does not implement vector search or keyword search. It assumes the host framework already has those capabilities and provides the post-processing layer that turns raw search results into ranked, deduplicated, diversity-aware output.
+The module is harness-agnostic. It does not implement vector search or keyword search. It assumes the host framework already has those capabilities and provides the post-processing layer.
 
 ### Why hybrid search matters
 
@@ -394,7 +394,7 @@ The production configuration uses 60% vector similarity and 40% BM25 keyword mat
 
 Different FTS engines use different scoring conventions. SQLite FTS5's bm25() function returns negative values where more negative means more relevant. Elasticsearch returns positive relevance scores. Some engines return ordinal ranks where 0 is best.
 
-The bm25RankToScore function normalizes all of these into a consistent [0, 1) range via an explicit rankType parameter. In sqlite mode (the default), negative values are treated as relevance and normalized via |rank| / (1 + |rank|), while non-negative values return 0 (no relevance). In ordinal mode, the function normalizes via 1 / (1 + rank). In relevance mode, it normalizes via score / (1 + score). The explicit parameter prevents the ambiguity where a rank of 0 could mean either "top result" (ordinal) or "no match" (sqlite) — the caller declares their engine's convention.
+The bm25RankToScore function normalizes all of these into a consistent [0, 1) range via an explicit rankType parameter. In sqlite mode (the default), negative values are treated as relevance and normalized via |rank| / (1 + |rank|), while non-negative values return 0 (no relevance). In ordinal mode, the function normalizes via 1 / (1 + rank). In relevance mode, it normalizes via score / (1 + score). The explicit parameter prevents the ambiguity where a rank of 0 could mean either "top result" (ordinal) or "no match" (sqlite); the caller declares their engine's convention.
 
 The buildFtsQuery function converts natural language queries into FTS5 MATCH syntax by extracting word-like tokens and quoting them with AND conjunction. It handles Unicode word characters and returns null for empty or punctuation-only input.
 
@@ -498,7 +498,7 @@ You provide the session management for tracking turns. The kit needs to know the
 
 You provide the LLM provider for the agent itself. The kit does not call the LLM. It prepares data structures and text blocks that the host framework can inject into prompts.
 
-The kit provides hybrid search merging with BM25 score normalization, temporal decay, and MMR diversity re-ranking. This is the post-processing layer that turns raw vector and keyword results into ranked, deduplicated, diversity-aware output.
+The kit provides hybrid search merging with BM25 score normalization, temporal decay, and MMR diversity re-ranking.
 
 The kit provides entity index building and loading. The build process scans files and produces the JSON index. The loader reads the index and provides pre-built regex matchers for the recall pipeline.
 
