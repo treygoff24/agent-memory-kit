@@ -42,6 +42,18 @@ The kit has no external database dependencies. It reads markdown files with YAML
                                       │
                                       ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
+│                     HYBRID SEARCH (BM25 + Vector + Decay)                   │
+│                                                                             │
+│  Host provides vector similarity scores and BM25 keyword scores.            │
+│  Kit merges with configurable weights (default 60% vector, 40% BM25).       │
+│  Temporal decay: e^(-λ·age) with configurable half-life (default 60 days).  │
+│  Evergreen knowledge files exempt from decay.                               │
+│  MMR diversity re-ranking prevents near-duplicate results (λ=0.65).         │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+                                      │
+                                      ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
 │                           ENTITY INDEX (JSON)                               │
 │                                                                             │
 │  Built nightly from frontmatter. Maps entity names to file paths,          │
@@ -383,6 +395,149 @@ if (result.committed) {
 ```
 
 Validation checks for valid YAML frontmatter, ensures the size delta is within the configured limit (default 2048 bytes), and scans for injection patterns like role markers (`system:`, `assistant:`, `user:`) and boundary delimiters (`<<<`, `[INST]`, `<|im_start|>`). The system snapshots the current PSM file before overwriting. Rejected writes get logged to `rejected.jsonl` with timestamps and reasons.
+
+## Hybrid search with BM25, temporal decay, and MMR
+
+The search module provides the scoring and post-processing layer for memory search. Your host framework handles the actual vector and keyword queries; this module combines their results with configurable weights, applies temporal decay to privilege recent memories, and runs MMR diversity re-ranking to prevent near-duplicate results from dominating.
+
+This is the same pipeline running in production since January 2026 with a 60/40 vector/BM25 split, 60-day temporal decay half-life, and MMR lambda of 0.65.
+
+```typescript
+import {
+  mergeHybridResults,
+  bm25RankToScore,
+  buildFtsQuery,
+  scoreKeywordResults,
+} from 'agent-memory-kit/search';
+
+// Step 1: Host runs vector search (your embedding store)
+const vectorResults = await myVectorStore.search(query, { limit: 48 });
+
+// Step 2: Host runs keyword search (your FTS engine)
+const ftsQuery = buildFtsQuery(query); // '"BM25" AND "temporal" AND "decay"'
+const rawKeywordResults = await myFtsEngine.search(ftsQuery);
+const keywordResults = scoreKeywordResults(rawKeywordResults);
+
+// Step 3: Merge with the full pipeline
+const results = await mergeHybridResults({
+  vector: vectorResults,
+  keyword: keywordResults,
+  config: {
+    vectorWeight: 0.6,
+    textWeight: 0.4,
+    temporalDecay: { enabled: true, halfLifeDays: 60 },
+    mmr: { enabled: true, lambda: 0.65 },
+    workspaceDir: './my-workspace',
+  },
+});
+```
+
+### BM25 score normalization
+
+SQLite FTS5's `bm25()` function returns negative values where more negative means more relevant. Other engines return positive relevance scores or ordinal ranks. The `bm25RankToScore()` function normalizes all of these into a consistent [0, 1) range suitable for weighted combination with vector similarity scores.
+
+```typescript
+import { bm25RankToScore } from 'agent-memory-kit/search';
+
+bm25RankToScore(-5.2);  // => 0.839  (highly relevant, SQLite FTS5)
+bm25RankToScore(-0.5);  // => 0.333  (moderate relevance)
+bm25RankToScore(0);     // => 1.0    (rank 0 = top result, ordinal)
+bm25RankToScore(10);    // => 0.091  (low rank)
+```
+
+### Temporal decay
+
+Memory search should privilege recent information. A meeting note from yesterday matters more than one from three months ago, even if the older note has higher vector similarity. Temporal decay applies an exponential multiplier to scores based on document age.
+
+The formula is `score × e^(-λ × age)` where `λ = ln(2) / halfLifeDays`. With a 60-day half-life, a 60-day-old memory retains 50% of its original score. A 120-day-old memory retains 25%.
+
+Evergreen knowledge files are exempt from decay. `MEMORY.md` at the workspace root and non-dated files under `memory/` (like `memory/knowledge/entities.md` or `memory/projects/active.md`) keep their full scores regardless of age. Dated files like `memory/episodic/2026-04-02.md` have their age extracted from the filename. Other files fall back to filesystem modification time.
+
+```typescript
+import {
+  applyTemporalDecay,
+  calculateTemporalDecayMultiplier,
+  isEvergreenMemoryPath,
+} from 'agent-memory-kit/search';
+
+// Check if a path is evergreen (no decay)
+isEvergreenMemoryPath('MEMORY.md');                    // true
+isEvergreenMemoryPath('memory/knowledge/people.md');   // true
+isEvergreenMemoryPath('memory/episodic/2026-04-02.md'); // false
+
+// Calculate decay multiplier directly
+calculateTemporalDecayMultiplier({ ageInDays: 60, halfLifeDays: 60 }); // => 0.5
+calculateTemporalDecayMultiplier({ ageInDays: 0, halfLifeDays: 60 });  // => 1.0
+
+// Apply to search results
+const decayed = await applyTemporalDecay({
+  results: searchResults,
+  config: { enabled: true, halfLifeDays: 60 },
+  workspaceDir: './my-workspace',
+});
+```
+
+### MMR diversity re-ranking
+
+Dense embeddings have a specific failure mode: near-duplicate chunks from the same file can dominate the top results because they all score similarly. MMR (Maximal Marginal Relevance) fixes this by iteratively selecting results that balance relevance with diversity.
+
+At each step, the algorithm picks the result that maximizes `λ × relevance - (1-λ) × max_similarity_to_already_selected`. Lambda of 0.65 means the system values relevance (65%) over diversity (35%), penalizing results too similar to already-selected ones without being so aggressive that it includes irrelevant files.
+
+Similarity is computed using Jaccard on tokenized text, with support for CJK character unigrams and bigrams.
+
+```typescript
+import { mmrRerank, textSimilarity } from 'agent-memory-kit/search';
+
+// Check text similarity directly
+textSimilarity('the SEZ Act enables zones', 'SEZ Act zone enablement'); // ~0.6
+
+// Re-rank any scored items for diversity
+const diverse = mmrRerank(items, { enabled: true, lambda: 0.65 });
+```
+
+### Query building
+
+`buildFtsQuery` converts natural language into FTS5 MATCH syntax. Each word token gets quoted and joined with AND. Returns null for empty or punctuation-only input.
+
+```typescript
+import { buildFtsQuery } from 'agent-memory-kit/search';
+
+buildFtsQuery('BM25 temporal decay');  // '"BM25" AND "temporal" AND "decay"'
+buildFtsQuery('!!!');                  // null
+```
+
+### Search configuration reference
+
+**HybridMergeConfig** controls the full merge pipeline.
+
+```typescript
+interface HybridMergeConfig {
+  vectorWeight: number;                    // Weight for vector scores (default: 0.6)
+  textWeight: number;                      // Weight for BM25 scores (default: 0.4)
+  workspaceDir?: string;                   // For temporal decay file-age lookups
+  temporalDecay?: Partial<TemporalDecayConfig>;
+  mmr?: Partial<MMRConfig>;
+  nowMs?: number;                          // Override time for testing
+}
+```
+
+**TemporalDecayConfig** controls score decay by age.
+
+```typescript
+interface TemporalDecayConfig {
+  enabled: boolean;      // Default: false
+  halfLifeDays: number;  // Default: 30
+}
+```
+
+**MMRConfig** controls diversity re-ranking.
+
+```typescript
+interface MMRConfig {
+  enabled: boolean;  // Default: false
+  lambda: number;    // Default: 0.7 (0 = max diversity, 1 = max relevance)
+}
+```
 
 ## How the index builder works
 

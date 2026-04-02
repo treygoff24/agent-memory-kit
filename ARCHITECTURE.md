@@ -14,7 +14,7 @@ The library has no required external services. It does not connect to a database
 
 This makes the kit straightforward to run, debug, and reason about. It also means the integration points with your framework are explicit and limited: the host framework calls the kit's library functions, the kit reads and writes files, and the host framework decides what to do with the results. There is no side channel, no background daemon, no event bus. If something is not working, you can trace it with ordinary file system tools and ordinary JavaScript debugging.
 
-One thing the kit does not do is semantic search. It assumes your host framework has a search capability for natural-language queries. The kit augments that capability with a fast, cheap, rule-based string-matching layer that runs on every inbound message without requiring a round-trip to a vector database. If your framework does not use a vector store at all, the string-matching layer is still useful. If your framework already has very fast semantic search, the string-matching layer adds marginal value for entity recall but still brings the active entity tracking and recency context.
+The kit does not implement vector search or BM25 keyword search engines directly. Those live in the host framework's database layer. What the kit does provide is the hybrid merge pipeline that combines raw vector and keyword results with configurable weights, applies temporal decay to privilege recent memories, and runs MMR diversity re-ranking to prevent near-duplicate results. It also provides a fast, cheap, rule-based string-matching layer that runs on every inbound message without requiring a round-trip to a vector database. If your framework does not use a vector store at all, the string-matching layer is still useful. If your framework already has very fast semantic search, the string-matching layer adds marginal value for entity recall but still brings the active entity tracking and recency context.
 
 ## The four data paths
 
@@ -32,7 +32,7 @@ If your framework does not use a vector store at all, you can skip the indexing 
 
 The read path splits into two separate mechanisms that serve different purposes.
 
-Active search is the case where the agent explicitly calls memory_search with a query string. That query goes to the host framework, which runs hybrid vector and BM25 keyword search, applies reranking with MMR diversity at lambda 0.65 and temporal decay with a 60-day half-life, and returns the top 8 results with a minimum score threshold of 0.25. The kit does not implement search.
+Active search is the case where the agent explicitly calls memory_search with a query string. That query goes to the host framework, which runs vector and BM25 keyword searches, then feeds the raw results into the kit's hybrid merge pipeline. The pipeline merges results with configurable weights (default 60% vector, 40% BM25), applies temporal decay with a configurable half-life, and runs MMR diversity re-ranking before returning the top results. The kit provides the merge, decay, and reranking logic; the host provides the actual search backends.
 
 Passive recall is the case where an inbound message arrives and the system proactively surfaces relevant context without the agent asking for it. That is where the kit operates. The system runs fast string matching against the entity index, assembles matching entity summaries, optionally traverses one-hop related files, and injects the assembled block as a passive context addition to the system prompt. The budget for this block is configurable but defaults to 400 tokens.
 
@@ -378,6 +378,66 @@ rejectStagedWrite is available for cases where the host framework wants to expli
 
 The host framework owns the review decision. It calls hasStagedWrite to detect whether a subagent left staged content, calls commitStagedWrite or rejectStagedWrite based on its review, and handles whatever review interface it wants to provide. The kit does not implement the review UI or the approval workflow.
 
+## The search module
+
+The search module provides the hybrid merge pipeline that combines vector similarity scores with BM25 keyword scores, applies temporal decay to privilege recent memories, and runs MMR diversity re-ranking to prevent near-duplicate results from dominating. This is the same pipeline that has been running in production since January 2026.
+
+The module is harness-agnostic. It does not implement vector search or keyword search. It assumes the host framework already has those capabilities and provides the post-processing layer that turns raw search results into ranked, deduplicated, diversity-aware output.
+
+### Why hybrid search matters
+
+Pure vector search has a specific failure mode. If you search for "Specgate" and there is a file literally called specgate.md with the word "Specgate" in its title, vector search sometimes ranks it below a semantically similar but less exact match. Dense embeddings operate in a continuous similarity space where "Specgate" and "specification enforcement" are close together. Keyword search catches exact mentions instantly. You need both.
+
+The production configuration uses 60% vector similarity and 40% BM25 keyword matching. This gives vector search enough weight to surface semantically relevant results while ensuring exact keyword matches always appear.
+
+### BM25 score normalization
+
+SQLite FTS5's bm25() function returns negative values where more negative means more relevant. Other FTS engines return positive relevance scores or ordinal ranks. The bm25RankToScore function normalizes all of these into a consistent [0, 1) range.
+
+For negative ranks (SQLite FTS5 convention), the function treats the absolute value as a relevance score and normalizes via relevance / (1 + relevance). For non-negative ranks (ordinal convention), it normalizes via 1 / (1 + rank). The result is always in [0, 1) which makes it safe to combine with vector similarity scores using a weighted sum.
+
+The buildFtsQuery function converts natural language queries into FTS5 MATCH syntax by extracting word-like tokens and quoting them with AND conjunction. It handles Unicode word characters and returns null for empty or punctuation-only input.
+
+### Temporal decay
+
+Memory search should privilege recent information. A meeting note from yesterday matters more than one from three months ago, even if the older note has higher vector similarity. Temporal decay applies an exponential multiplier to scores based on document age.
+
+The decay formula is score multiplied by e raised to the power of negative lambda times age, where lambda equals the natural log of 2 divided by halfLifeDays. This means that at exactly halfLifeDays, the multiplier is 0.5. With a 60-day half-life, a 60-day-old memory retains half its original score. A 120-day-old memory retains 25%.
+
+The system determines document age through three mechanisms tried in order. First, it parses the date from the file path for dated memory files like memory/episodic/2026-04-02.md. Second, it checks whether the file is an evergreen memory file that should not decay at all. Third, it falls back to the file system modification time if a workspace directory is provided.
+
+Evergreen files include MEMORY.md at the workspace root and any non-dated file under the memory directory. These are knowledge files that represent current truth rather than historical events. A file like memory/knowledge/entities.md or memory/projects/active.md should not be penalized for being old because its content is actively maintained and represents the current state of the world.
+
+The decay is applied after the weighted merge of vector and keyword scores but before the final ranking. This ordering matters because it ensures that the decay operates on the combined relevance signal rather than on individual components.
+
+### MMR diversity re-ranking
+
+Dense embeddings produce a specific failure mode in search results. When a file has multiple chunks indexed, those chunks often have very similar embeddings because they come from the same document about the same topic. Without diversity re-ranking, the top 8 results might include 3 or 4 chunks from the same file, which wastes the result budget on redundant information.
+
+MMR (Maximal Marginal Relevance) fixes this by iteratively selecting results that balance relevance with diversity. The algorithm starts with the highest-scoring result. For each subsequent selection, it picks the result that maximizes lambda times relevance minus (1 minus lambda) times the maximum similarity to any already-selected result.
+
+Similarity between results is computed using Jaccard similarity on tokenized text. The tokenizer extracts ASCII word tokens and handles CJK text by producing both character unigrams and adjacent character bigrams. The bigrams are only produced from characters that are actually adjacent in the original text, which prevents spurious cross-boundary pairs in mixed-script content.
+
+The production configuration uses lambda 0.65, which means the system values relevance (65%) over diversity (35%). This penalizes results too similar to already-selected ones without being so aggressive that it includes irrelevant files just for variety.
+
+Scores are normalized to [0, 1] before MMR computation so that the relevance and similarity components are on comparable scales. The original scores are preserved as tiebreakers when MMR scores are equal.
+
+### The merge pipeline
+
+The mergeHybridResults function orchestrates the full pipeline in five steps.
+
+First, it deduplicates by chunk ID. Results that appear in both the vector and keyword sets get scores from both. Results in only one set get zero for the other component.
+
+Second, it computes the weighted combined score as vectorWeight times vectorScore plus textWeight times textScore.
+
+Third, it applies temporal decay if enabled, multiplying each score by the exponential decay factor based on document age.
+
+Fourth, it sorts by the decayed score in descending order.
+
+Fifth, if MMR is enabled, it re-ranks the sorted results for diversity. The re-ranking preserves the score ordering as a baseline but may promote lower-scored results that are more diverse than higher-scored near-duplicates.
+
+The host framework typically takes the top N results from this pipeline and either returns them to the agent via the memory_search tool or injects them as context.
+
 ## Error handling philosophy
 
 The library fails open rather than failing closed. Entity index load failure returns null, and the host falls back to semantic search. File read failure returns null and skips that file. Frontmatter parse failure returns null and skips that file. Missing frontmatter fields return undefined and skip that field, leaving other fields intact. Path traversal attempts return null and block the operation. Invalid agent or session IDs return false and block the operation. Only the CLI wrapper scripts exit with non-zero codes. Library functions return null, false, or empty arrays on failure and never throw.
@@ -428,13 +488,15 @@ Subagent writeback: psmDir, stagingDir, and snapshotDir are required, maxDeltaBy
 
 The kit is designed to integrate with your existing agent framework, not replace it. You bring the parts that are specific to your setup, and the kit provides the parts that are specific to memory management.
 
-You provide the vector store for semantic search. The kit assumes this exists and will fall back to it when string matching finds nothing, but it does not implement or configure the vector store itself.
+You provide the vector store and keyword search engine. The kit assumes these exist and provides the hybrid merge pipeline that combines their results. It will fall back to semantic search when string matching finds nothing.
 
 You provide the file system for memory storage. The kit assumes a directory structure with a memory/ subdirectory containing markdown files with YAML frontmatter. It does not enforce a particular directory layout beyond what the entity index scanner expects, which is a memory/ directory at the workspace root and a MEMORY.md file in the workspace root.
 
 You provide the session management for tracking turns. The kit needs to know the current turn number to compute active entity decay. It does not track sessions internally. The host framework passes turn numbers to the active entities set and uses them to compute weights.
 
 You provide the LLM provider for the agent itself. The kit does not call the LLM. It prepares data structures and text blocks that the host framework can inject into prompts.
+
+The kit provides hybrid search merging with BM25 score normalization, temporal decay, and MMR diversity re-ranking. This is the post-processing layer that turns raw vector and keyword results into ranked, deduplicated, diversity-aware output.
 
 The kit provides entity index building and loading. The build process scans files and produces the JSON index. The loader reads the index and provides pre-built regex matchers for the recall pipeline.
 
@@ -485,6 +547,8 @@ This is one possible integration pattern. The kit does not require this exact se
 All public types export from the package root. You can import them directly from 'agent-memory-kit'.
 
 The recall module exports lookupEntities, buildMatchers, EntityIndexLoader, ActiveEntitiesSet, computeEntityBudget, selectEntities, detectTopicShift, RecencyContextCache, and getRecencyContext.
+
+The search module exports mergeHybridResults, buildFtsQuery, bm25RankToScore, scoreKeywordResults, applyTemporalDecay, calculateTemporalDecayMultiplier, applyTemporalDecayToScore, toDecayLambda, parseMemoryDateFromPath, isEvergreenMemoryPath, extractTimestamp, mmrRerank, applyMMRToHybridResults, computeMMRScore, tokenize, jaccardSimilarity, and textSimilarity.
 
 The learning module exports EntityDiscoveryManager, LearningNudgeManager, and RelevanceFeedbackTracker.
 

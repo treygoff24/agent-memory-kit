@@ -72,6 +72,46 @@ export {
 
 export type { BuildIndexOptions } from './index/index.js';
 
+// ── Search Module ───────────────────────────────────────────────────────────
+
+export {
+  // BM25
+  buildFtsQuery,
+  bm25RankToScore,
+  scoreKeywordResults,
+  // Temporal decay
+  toDecayLambda,
+  calculateTemporalDecayMultiplier,
+  applyTemporalDecayToScore,
+  parseMemoryDateFromPath,
+  isEvergreenMemoryPath,
+  applyTemporalDecay,
+  DEFAULT_TEMPORAL_DECAY_CONFIG,
+  // MMR
+  tokenize,
+  jaccardSimilarity,
+  textSimilarity,
+  computeMMRScore,
+  mmrRerank,
+  applyMMRToHybridResults,
+  DEFAULT_MMR_CONFIG,
+  // Hybrid merge
+  mergeHybridResults,
+} from './search/index.js';
+
+export type {
+  KeywordResult,
+  ScoredKeywordResult,
+  TemporalDecayConfig,
+  MMRConfig,
+  MMRItem,
+  HybridSource,
+  HybridVectorResult,
+  HybridKeywordResult,
+  HybridSearchResult,
+  HybridMergeConfig,
+} from './search/index.js';
+
 // ── Subagent Module ─────────────────────────────────────────────────────────
 
 export {

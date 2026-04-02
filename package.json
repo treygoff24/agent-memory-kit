@@ -26,6 +26,10 @@
       "import": "./dist/learning/index.js",
       "types": "./dist/learning/index.d.ts"
     },
+    "./search": {
+      "import": "./dist/search/index.js",
+      "types": "./dist/search/index.d.ts"
+    },
     "./subagent": {
       "import": "./dist/subagent/index.js",
       "types": "./dist/subagent/index.d.ts"
