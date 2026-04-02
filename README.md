@@ -416,7 +416,8 @@ const vectorResults = await myVectorStore.search(query, { limit: 48 });
 // Step 2: Host runs keyword search (your FTS engine)
 const ftsQuery = buildFtsQuery(query); // '"BM25" AND "temporal" AND "decay"'
 const rawKeywordResults = await myFtsEngine.search(ftsQuery);
-const keywordResults = scoreKeywordResults(rawKeywordResults);
+const keywordResults = scoreKeywordResults(rawKeywordResults); // default: 'sqlite'
+// Or for other engines: scoreKeywordResults(rawResults, 'relevance')
 
 // Step 3: Merge with the full pipeline
 const results = await mergeHybridResults({
@@ -434,15 +435,25 @@ const results = await mergeHybridResults({
 
 ### BM25 score normalization
 
-SQLite FTS5's `bm25()` function returns negative values where more negative means more relevant. Other engines return positive relevance scores or ordinal ranks. The `bm25RankToScore()` function normalizes all of these into a consistent [0, 1) range suitable for weighted combination with vector similarity scores.
+Different FTS engines use different scoring conventions. SQLite FTS5's `bm25()` returns negative values where more negative means more relevant. Elasticsearch returns positive relevance scores. Some engines return ordinal ranks. The `bm25RankToScore()` function normalizes all of these into a consistent [0, 1) range suitable for weighted combination with vector similarity scores.
+
+The `rankType` parameter declares the convention your engine uses:
 
 ```typescript
 import { bm25RankToScore } from 'agent-memory-kit/search';
 
-bm25RankToScore(-5.2);  // => 0.839  (highly relevant, SQLite FTS5)
-bm25RankToScore(-0.5);  // => 0.333  (moderate relevance)
-bm25RankToScore(0);     // => 1.0    (rank 0 = top result, ordinal)
-bm25RankToScore(10);    // => 0.091  (low rank)
+// SQLite FTS5 (default) — negative values, more negative = more relevant
+bm25RankToScore(-5.2)              // => 0.839  (highly relevant)
+bm25RankToScore(-0.5)              // => 0.333  (moderate relevance)
+bm25RankToScore(0)                 // => 0.0    (no relevance)
+
+// Ordinal rank — 0 = best match, higher = worse
+bm25RankToScore(0, 'ordinal')      // => 1.0    (top result)
+bm25RankToScore(10, 'ordinal')     // => 0.091  (low rank)
+
+// Raw relevance score — higher = better
+bm25RankToScore(50, 'relevance')   // => 0.980  (highly relevant)
+bm25RankToScore(0.5, 'relevance')  // => 0.333  (moderate)
 ```
 
 ### Temporal decay

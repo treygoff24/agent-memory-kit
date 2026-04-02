@@ -13,6 +13,21 @@
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
+/**
+ * How to interpret the raw rank value from the FTS engine.
+ *
+ * - `'sqlite'`: SQLite FTS5 convention. bm25() returns negative values
+ *   where more negative = more relevant. A rank of -5 is more relevant
+ *   than -1. Normalized via |rank| / (1 + |rank|).
+ *
+ * - `'ordinal'`: Positional rank where 0 = best match, 1 = second best, etc.
+ *   Normalized via 1 / (1 + rank).
+ *
+ * - `'relevance'`: Raw positive relevance score where higher = more relevant.
+ *   Normalized via score / (1 + score).
+ */
+export type RankType = 'sqlite' | 'ordinal' | 'relevance';
+
 export interface KeywordResult {
   /** Unique chunk/document identifier */
   id: string;
@@ -27,9 +42,10 @@ export interface KeywordResult {
   /** Matched text snippet */
   snippet: string;
   /**
-   * Raw BM25 rank from the FTS engine. SQLite FTS5 bm25() returns negative
-   * values where more negative = more relevant. Other engines may return
-   * positive relevance scores. Use bm25RankToScore() to normalize.
+   * Raw rank/score from the FTS engine. Interpretation depends on rankType:
+   * - sqlite: negative values, more negative = more relevant
+   * - ordinal: non-negative integers, 0 = best
+   * - relevance: positive values, higher = more relevant
    */
   rank: number;
 }
@@ -72,8 +88,7 @@ export function buildFtsQuery(raw: string): string | null {
   if (tokens.length === 0) {
     return null;
   }
-  const quoted = tokens.map((t) => `"${t.replaceAll('"', '')}"`);
-  return quoted.join(' AND ');
+  return tokens.map((t) => `"${t}"`).join(' AND ');
 }
 
 // ── Score Normalization ────────────────────────────────────────────────────
@@ -81,32 +96,59 @@ export function buildFtsQuery(raw: string): string | null {
 /**
  * Convert a raw BM25 rank into a normalized score in [0, 1).
  *
- * SQLite FTS5's bm25() function returns negative values where more negative
- * means more relevant. This function handles that convention:
+ * The rankType parameter declares the convention used by your FTS engine:
  *
- * - Negative rank (SQLite FTS5): treats -rank as relevance, normalizes
- *   via relevance / (1 + relevance)
- * - Non-negative rank (ordinal): normalizes via 1 / (1 + rank)
- * - Non-finite: returns a small default score
+ * - `'sqlite'` (default): SQLite FTS5's bm25() returns negative values
+ *   where more negative = more relevant. Normalizes via |rank| / (1 + |rank|).
+ *   A rank of 0 means no relevance and returns 0.
  *
- * The output is always in [0, 1), suitable for weighted combination with
- * vector similarity scores.
+ * - `'ordinal'`: Positional rank (0 = best). Normalizes via 1 / (1 + rank).
+ *
+ * - `'relevance'`: Raw positive score (higher = better).
+ *   Normalizes via score / (1 + score).
+ *
+ * Non-finite values always return a small default score.
  *
  * @example
- * bm25RankToScore(-5.2)   // => 0.839  (highly relevant)
- * bm25RankToScore(-0.5)   // => 0.333  (moderately relevant)
- * bm25RankToScore(0)      // => 1.0    (rank 0 = top result)
- * bm25RankToScore(10)     // => 0.091  (low rank)
+ * // SQLite FTS5 (default)
+ * bm25RankToScore(-5.2)              // => 0.839  (highly relevant)
+ * bm25RankToScore(-0.5)              // => 0.333  (moderately relevant)
+ * bm25RankToScore(0)                 // => 0.0    (no relevance)
+ *
+ * // Ordinal rank
+ * bm25RankToScore(0, 'ordinal')      // => 1.0    (top result)
+ * bm25RankToScore(10, 'ordinal')     // => 0.091  (low rank)
+ *
+ * // Raw relevance score
+ * bm25RankToScore(50, 'relevance')   // => 0.980  (highly relevant)
+ * bm25RankToScore(0.5, 'relevance')  // => 0.333  (moderate)
  */
-export function bm25RankToScore(rank: number): number {
+export function bm25RankToScore(rank: number, rankType: RankType = 'sqlite'): number {
   if (!Number.isFinite(rank)) {
     return 1 / (1 + 999);
   }
-  if (rank < 0) {
-    const relevance = -rank;
-    return relevance / (1 + relevance);
+
+  switch (rankType) {
+    case 'sqlite': {
+      // SQLite FTS5: negative values, more negative = more relevant
+      // rank=0 means no match/relevance → score 0
+      if (rank >= 0) {
+        return 0;
+      }
+      const relevance = -rank;
+      return relevance / (1 + relevance);
+    }
+    case 'ordinal': {
+      // Positional rank: 0 = best, higher = worse
+      const clampedRank = Math.max(0, rank);
+      return 1 / (1 + clampedRank);
+    }
+    case 'relevance': {
+      // Raw relevance score: higher = better
+      const clampedScore = Math.max(0, rank);
+      return clampedScore / (1 + clampedScore);
+    }
   }
-  return 1 / (1 + rank);
 }
 
 /**
@@ -114,8 +156,14 @@ export function bm25RankToScore(rank: number): number {
  *
  * Convenience wrapper that applies bm25RankToScore to each result's rank
  * and returns the scored form ready for hybrid merging.
+ *
+ * @param results Raw keyword results from the FTS engine
+ * @param rankType How to interpret the rank values (default: 'sqlite')
  */
-export function scoreKeywordResults(results: KeywordResult[]): ScoredKeywordResult[] {
+export function scoreKeywordResults(
+  results: KeywordResult[],
+  rankType: RankType = 'sqlite',
+): ScoredKeywordResult[] {
   return results.map((r) => ({
     id: r.id,
     path: r.path,
@@ -123,6 +171,6 @@ export function scoreKeywordResults(results: KeywordResult[]): ScoredKeywordResu
     endLine: r.endLine,
     source: r.source,
     snippet: r.snippet,
-    textScore: bm25RankToScore(r.rank),
+    textScore: bm25RankToScore(r.rank, rankType),
   }));
 }

@@ -37,6 +37,7 @@ export {
   buildFtsQuery,
   bm25RankToScore,
   scoreKeywordResults,
+  type RankType,
   type KeywordResult,
   type ScoredKeywordResult,
 } from './bm25.js';

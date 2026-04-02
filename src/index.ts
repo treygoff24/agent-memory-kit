@@ -100,6 +100,7 @@ export {
 } from './search/index.js';
 
 export type {
+  RankType,
   KeywordResult,
   ScoredKeywordResult,
   TemporalDecayConfig,

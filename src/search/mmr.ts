@@ -42,13 +42,16 @@ const CJK_RE = /[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7
 /**
  * Tokenize text for Jaccard similarity computation.
  *
- * Extracts alphanumeric tokens plus CJK unigrams and adjacent CJK bigrams.
- * Bigrams are only created from characters adjacent in the original text,
- * so mixed content won't produce spurious cross-boundary pairs.
+ * Extracts Unicode word tokens (including accented characters like café,
+ * próspera) plus CJK unigrams and adjacent CJK bigrams. Bigrams are only
+ * created from characters adjacent in the original text, so mixed content
+ * won't produce spurious cross-boundary pairs.
  */
 export function tokenize(text: string): Set<string> {
   const lower = text.toLowerCase();
-  const ascii = lower.match(/[a-z0-9_]+/g) ?? [];
+
+  // Unicode-aware word extraction — handles diacritics, accented chars, etc.
+  const words = lower.match(/[\p{L}\p{N}_]+/gu) ?? [];
 
   const chars = Array.from(lower);
   const cjkData: { char: string; index: number }[] = [];
@@ -66,7 +69,7 @@ export function tokenize(text: string): Set<string> {
   }
 
   const unigrams = cjkData.map((d) => d.char);
-  return new Set([...ascii, ...bigrams, ...unigrams]);
+  return new Set([...words, ...bigrams, ...unigrams]);
 }
 
 // ── Similarity ─────────────────────────────────────────────────────────────
@@ -106,29 +109,6 @@ export function textSimilarity(contentA: string, contentB: string): number {
 
 // ── MMR Scoring ────────────────────────────────────────────────────────────
 
-function maxSimilarityToSelected(
-  item: MMRItem,
-  selectedItems: MMRItem[],
-  tokenCache: Map<string, Set<string>>,
-): number {
-  if (selectedItems.length === 0) {
-    return 0;
-  }
-
-  let maxSim = 0;
-  const itemTokens = tokenCache.get(item.id) ?? tokenize(item.content);
-
-  for (const selected of selectedItems) {
-    const selectedTokens = tokenCache.get(selected.id) ?? tokenize(selected.content);
-    const sim = jaccardSimilarity(itemTokens, selectedTokens);
-    if (sim > maxSim) {
-      maxSim = sim;
-    }
-  }
-
-  return maxSim;
-}
-
 /**
  * Compute MMR score for a candidate item.
  * MMR = λ * relevance - (1-λ) * max_similarity_to_selected
@@ -146,6 +126,11 @@ export function computeMMRScore(relevance: number, maxSimilarity: number, lambda
  * 1. Start with the highest-scoring item
  * 2. For each remaining slot, pick the item that maximizes the MMR score
  * 3. MMR = λ * relevance - (1-λ) * max_similarity_to_already_selected
+ *
+ * Uses an incremental maxSim cache: when an item is selected, each remaining
+ * candidate's cached max similarity is updated by comparing only against the
+ * newly selected item. This gives O(N²) total similarity comparisons instead
+ * of O(N³).
  *
  * @param items Items to re-rank (must have score and content)
  * @param config MMR configuration
@@ -171,15 +156,27 @@ export function mmrRerank<T extends MMRItem>(items: T[], config: Partial<MMRConf
     tokenCache.set(item.id, tokenize(item.content));
   }
 
-  // Normalize scores to [0, 1] for fair comparison with similarity
-  const maxScore = Math.max(...items.map((i) => i.score));
-  const minScore = Math.min(...items.map((i) => i.score));
+  // Safe min/max without spread (avoids stack overflow on large arrays)
+  let maxScore = -Infinity;
+  let minScore = Infinity;
+  for (const item of items) {
+    if (item.score > maxScore) maxScore = item.score;
+    if (item.score < minScore) minScore = item.score;
+  }
   const scoreRange = maxScore - minScore;
 
   const normalizeScore = (score: number): number => {
     if (scoreRange === 0) return 1;
     return (score - minScore) / scoreRange;
   };
+
+  // Incremental maxSim cache: tracks the maximum similarity each candidate
+  // has to any already-selected item. Updated incrementally when a new item
+  // is selected, avoiding O(N³) recomputation.
+  const maxSimCache = new Map<string, number>();
+  for (const item of items) {
+    maxSimCache.set(item.id, 0);
+  }
 
   const selected: T[] = [];
   const remaining = new Set(items);
@@ -190,7 +187,7 @@ export function mmrRerank<T extends MMRItem>(items: T[], config: Partial<MMRConf
 
     for (const candidate of remaining) {
       const normalizedRelevance = normalizeScore(candidate.score);
-      const maxSim = maxSimilarityToSelected(candidate, selected, tokenCache);
+      const maxSim = maxSimCache.get(candidate.id) ?? 0;
       const mmrScore = computeMMRScore(normalizedRelevance, maxSim, clampedLambda);
 
       if (
@@ -202,11 +199,23 @@ export function mmrRerank<T extends MMRItem>(items: T[], config: Partial<MMRConf
       }
     }
 
-    if (bestItem) {
-      selected.push(bestItem);
-      remaining.delete(bestItem);
-    } else {
+    if (!bestItem) {
       break;
+    }
+
+    selected.push(bestItem);
+    remaining.delete(bestItem);
+    maxSimCache.delete(bestItem.id);
+
+    // Update maxSim for all remaining candidates against the newly selected item
+    const selectedTokens = tokenCache.get(bestItem.id)!;
+    for (const candidate of remaining) {
+      const candidateTokens = tokenCache.get(candidate.id)!;
+      const sim = jaccardSimilarity(candidateTokens, selectedTokens);
+      const currentMax = maxSimCache.get(candidate.id) ?? 0;
+      if (sim > currentMax) {
+        maxSimCache.set(candidate.id, sim);
+      }
     }
   }
 

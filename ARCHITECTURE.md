@@ -392,9 +392,9 @@ The production configuration uses 60% vector similarity and 40% BM25 keyword mat
 
 ### BM25 score normalization
 
-SQLite FTS5's bm25() function returns negative values where more negative means more relevant. Other FTS engines return positive relevance scores or ordinal ranks. The bm25RankToScore function normalizes all of these into a consistent [0, 1) range.
+Different FTS engines use different scoring conventions. SQLite FTS5's bm25() function returns negative values where more negative means more relevant. Elasticsearch returns positive relevance scores. Some engines return ordinal ranks where 0 is best.
 
-For negative ranks (SQLite FTS5 convention), the function treats the absolute value as a relevance score and normalizes via relevance / (1 + relevance). For non-negative ranks (ordinal convention), it normalizes via 1 / (1 + rank). The result is always in [0, 1) which makes it safe to combine with vector similarity scores using a weighted sum.
+The bm25RankToScore function normalizes all of these into a consistent [0, 1) range via an explicit rankType parameter. In sqlite mode (the default), negative values are treated as relevance and normalized via |rank| / (1 + |rank|), while non-negative values return 0 (no relevance). In ordinal mode, the function normalizes via 1 / (1 + rank). In relevance mode, it normalizes via score / (1 + score). The explicit parameter prevents the ambiguity where a rank of 0 could mean either "top result" (ordinal) or "no match" (sqlite) — the caller declares their engine's convention.
 
 The buildFtsQuery function converts natural language queries into FTS5 MATCH syntax by extracting word-like tokens and quoting them with AND conjunction. It handles Unicode word characters and returns null for empty or punctuation-only input.
 
@@ -416,7 +416,9 @@ Dense embeddings produce a specific failure mode in search results. When a file 
 
 MMR (Maximal Marginal Relevance) fixes this by iteratively selecting results that balance relevance with diversity. The algorithm starts with the highest-scoring result. For each subsequent selection, it picks the result that maximizes lambda times relevance minus (1 minus lambda) times the maximum similarity to any already-selected result.
 
-Similarity between results is computed using Jaccard similarity on tokenized text. The tokenizer extracts ASCII word tokens and handles CJK text by producing both character unigrams and adjacent character bigrams. The bigrams are only produced from characters that are actually adjacent in the original text, which prevents spurious cross-boundary pairs in mixed-script content.
+Similarity between results is computed using Jaccard similarity on tokenized text. The tokenizer extracts Unicode word tokens (including accented characters like café and próspera) and handles CJK text by producing both character unigrams and adjacent character bigrams. The bigrams are only produced from characters that are actually adjacent in the original text, which prevents spurious cross-boundary pairs in mixed-script content.
+
+The MMR implementation uses an incremental maxSim cache for O(N²) total similarity comparisons. When an item is selected, each remaining candidate's cached max similarity is updated by comparing only against the newly selected item. This avoids the naïve O(N³) approach of recomputing max similarity against all selected items on every iteration. Score normalization uses a loop-based min/max rather than spread operators to avoid stack overflow on large result sets.
 
 The production configuration uses lambda 0.65, which means the system values relevance (65%) over diversity (35%). This penalizes results too similar to already-selected ones without being so aggressive that it includes irrelevant files just for variety.
 
