@@ -1,0 +1,57 @@
+{
+  "name": "agent-memory-kit",
+  "version": "0.1.0",
+  "description": "Standalone memory system for AI agents - recall, learning, and context management",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    },
+    "./recall": {
+      "import": "./dist/recall/index.js",
+      "types": "./dist/recall/index.d.ts"
+    },
+    "./learning": {
+      "import": "./dist/learning/index.js",
+      "types": "./dist/learning/index.d.ts"
+    },
+    "./subagent": {
+      "import": "./dist/subagent/index.js",
+      "types": "./dist/subagent/index.d.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "build:index": "tsx scripts/build-index.ts"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "tsx": "^4.19.3"
+  },
+  "peerDependencies": {
+    "typescript": ">=5.0.0"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "memory",
+    "context",
+    "llm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/openclaw-community/agent-memory-kit.git"
+  }
+}
